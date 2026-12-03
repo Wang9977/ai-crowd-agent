@@ -123,6 +123,16 @@ export AGENT_TOOL_MAX_ATTEMPTS=3
 export AGENT_ALLOWED_SCENES=retail_marketing
 ```
 
+## GitHub Pages 静态预览
+
+在仓库的 **Settings → Pages** 中，选择 **Deploy from a branch → `gh-pages` → `/ (root)`**。发布分支只存放构建产物和 `.nojekyll` 文件，不包含 Node 服务。
+
+```bash
+VITE_STATIC_PREVIEW=true npm run build -- --base /ai-crowd-agent/
+```
+
+更新预览时，将 `build/` 的内容和空的 `.nojekyll` 文件发布到 `gh-pages` 根目录。静态预览不支持在线对话、历史查询或创建人群；本地完整体验仍按上面的 Run 指南启动。
+
 ## 产品方案文档
 
 从传统三栏圈人页面（选授权标签、填参、拖拽交并差、规则转 SQL 创建人群包）升级为圈人 Agent 的需求、用户分析、竞品、PRD、执行计划、版本演进与效果验证，见 [`docs/product/`](./docs/product/README.md)。方案以复用原有业务后端为目标；业务基线、当前仓库原型、规划建议和模拟效果数据已分别标注，不代表已接入生产链路或取得实际收益。
