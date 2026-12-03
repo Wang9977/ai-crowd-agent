@@ -10,6 +10,7 @@ export async function runPresetCrowdSkillAgent(request: AgentRequest): Promise<S
     answer: skill ? `已命中${skill.label}，将复用沉淀好的高频圈人 Skill。` : "未命中固定标签组合 Skill。",
     dsl: [],
     conditions: [],
+    condition: [],
     protocol: [],
     missingSlots: skill ? [] : ["固定组合名称"],
     ui: [

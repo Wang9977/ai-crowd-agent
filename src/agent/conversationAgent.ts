@@ -34,7 +34,7 @@ function buildAssistantReply(result: Awaited<ReturnType<typeof runMainCrowdAgent
 
 export function createAgentSession(userId = "operator_lucas", sceneId = "retail_marketing"): AgentSessionState {
   return {
-    sessionId: `session_${Date.now().toString(36)}`,
+    sessionId: `session_${crypto.randomUUID()}`,
     userId,
     sceneId,
     messages: [

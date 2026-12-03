@@ -6,7 +6,11 @@
   "scripts": {
     "dev": "vite",
     "dev:agent": "tsx server/index.ts",
-    "build": "vite build"
+    "rag:seed:mock": "tsx server/scripts/seedMockTagVectors.ts",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/**/*.test.ts",
+    "check": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
     "@ant-design/x": "^2.9.0",
@@ -15,13 +19,17 @@
     "antd": "^6.5.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "*",
+    "dotenv": "^17.4.2",
     "lucide-react": "^0.487.0",
+    "pg": "^8.22.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "redis": "^6.2.0",
     "tailwind-merge": "*"
   },
   "devDependencies": {
     "@types/node": "^20.10.0",
+    "@types/pg": "^8.20.4",
     "@types/react": "^19.2.8",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react-swc": "^3.10.2",

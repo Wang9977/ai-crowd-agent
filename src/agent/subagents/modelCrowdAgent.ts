@@ -12,6 +12,7 @@ export async function runModelCrowdAgent(request: AgentRequest): Promise<SubAgen
     answer: missingSlots.length > 0 ? "已进入算法模型圈人链路，需要补充模型参数。" : "已生成算法模型人群任务，请确认阈值后创建。",
     dsl: [],
     conditions: [],
+    condition: [],
     protocol: [],
     missingSlots,
     ui: [

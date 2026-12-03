@@ -15,8 +15,10 @@ import {
   WifiOutlined,
 } from "@ant-design/icons";
 import {
+  confirmCrowdMemory,
   createAgentSession,
   crowdAgentSamples,
+  getHistory,
   sendAgentMessageSSE,
   type AgentRuntimeComponent,
   type AgentRuntimeStatus,
@@ -26,7 +28,7 @@ import {
   type ParsedTagCondition,
   type ProtocolNode,
 } from "../agent";
-import "./AgentDemo.css";
+import "./AgentMain.css";
 
 function formatParams(params: ParsedTagCondition["params"]) {
   const entries = Object.entries(params);
@@ -39,6 +41,22 @@ function countProtocolTags(protocol: ProtocolNode[]) {
 }
 
 const brandOptions = ["小米", "华为", "苹果"];
+
+const requestQueueComponent: AgentRuntimeComponent = {
+  id: "request",
+  type: "queue",
+  label: "请求队列",
+  status: "output-available",
+  items: [
+    { title: "接收用户输入", status: "completed" },
+    { title: "等待 Agent Runtime 分配执行节点", status: "completed" },
+    { title: "生成结构化圈人协议", status: "completed" },
+  ],
+};
+
+function isLikelyCrowdRequest(input: string) {
+  return /圈选|圈一批|创建人群|新建人群|找一批|筛选|人群|浏览|购买|加购|偏好|活跃|城市|品类|手机|模型|算法|预测|用户/.test(input);
+}
 
 function replaceBrandText(text: string, brand: string) {
   return text.replace(/小米|华为|苹果|iphone/gi, brand);
@@ -78,9 +96,14 @@ function patchResultBrand(result: MainAgentResult, nodeId: string, brand: string
     };
   });
 
+  next.condition = next.condition.map((condition) =>
+    condition.type === "tag" && condition.brandName ? { ...condition, brandName: brand } : condition,
+  );
+
   next.structuredOutput = {
     ...next.structuredOutput,
     dsl: next.dsl,
+    condition: next.condition,
     protocol: next.structuredOutput.protocol.map((node) => {
       if (node.type !== 2 || node.id !== nodeId) return node;
       return {
@@ -119,15 +142,17 @@ const runtimeStatusMeta: Record<AgentRuntimeStatus, { label: string; color: stri
   "input-available": { label: "Input available", color: "cyan" },
   running: { label: "Running", color: "processing" },
   "output-available": { label: "Completed", color: "success" },
-  "output-error": { label: "Needs input", color: "error" },
+  "needs-input": { label: "Needs input", color: "warning" },
+  "output-error": { label: "Failed", color: "error" },
   done: { label: "Done", color: "success" },
 };
 
 function componentStatusColor(status: AgentRuntimeComponent["status"]) {
   if (status === "pending") return "default";
   if (status === "active" || status === "running" || status === "input-streaming") return "processing";
+  if (status === "needs-input") return "warning";
   if (status === "output-error") return "error";
-  if (status === "output-available" || status === "complete" || status === "completed" || status === "done") return "success";
+  if (status === "output-available" || status === "completed" || status === "done") return "success";
   return "blue";
 }
 
@@ -139,6 +164,141 @@ function readableComponentType(type: AgentRuntimeComponent["type"]) {
     queue: "Queue",
     result: "Result",
   }[type];
+}
+
+function logicOperatorLabel(value: string, negative?: boolean) {
+  const normalized = value.toLowerCase();
+  if (negative) return normalized === "or" ? "并差" : "交差";
+  if (normalized === "or") return "并";
+  if (normalized === "not") return "差";
+  return "交";
+}
+
+function formatConditionTagDescription(condition: MainAgentResult["condition"][number]) {
+  if (condition.type !== "tag") return "";
+  const parts = [
+    condition.time ? `近${condition.time}天` : "",
+    condition.labelName,
+    condition.brandName,
+    condition.cateName,
+  ].filter(Boolean);
+  return parts.length > 0 ? `${parts.join(" · ")}的人` : "暂无描述信息";
+}
+
+function ResultLogicPreview({ result }: { result: MainAgentResult }) {
+  const conditionNodes = result.condition;
+  const logicItems: Array<{
+    key: string;
+    title: string;
+    description: string;
+    operator?: string;
+  }> = [];
+  let pendingOperator: string | undefined;
+
+  if (conditionNodes.filter((node) => node.type === "tag").length === 0) {
+    return <div className="agent-empty">当前没有可展示的标签逻辑。</div>;
+  }
+
+  conditionNodes.forEach((node, index) => {
+    if (node.type === "operator") {
+      pendingOperator = node.value;
+      return;
+    }
+    const title = node.labelName || `标签 ${logicItems.length + 1}`;
+    logicItems.push({
+      key: `${node.type}-${index}-${title}`,
+      title,
+      description: formatConditionTagDescription(node),
+      operator: logicItems.length > 0 ? pendingOperator ?? "AND" : undefined,
+    });
+    pendingOperator = undefined;
+  });
+
+  return (
+    <div className="agent-logic-preview">
+      <div className="agent-logic-group-label">条件组 1</div>
+      <div className="agent-logic-flow">
+        {logicItems.map((item) => (
+          <div className="agent-logic-row" key={item.key}>
+            <div className="agent-logic-rail">
+              {item.operator && <span>{logicOperatorLabel(item.operator)}</span>}
+            </div>
+            <div className="agent-logic-card">
+              <strong>{item.title}</strong>
+              <p>{item.description}</p>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ResultConfirmPanel({
+  result,
+  onConfirmCreateCrowd,
+  canShowConfirm,
+  isConfirming,
+  confirmed,
+  confirmError,
+}: {
+  result: MainAgentResult;
+  onConfirmCreateCrowd?: () => void;
+  canShowConfirm?: boolean;
+  isConfirming?: boolean;
+  confirmed?: boolean;
+  confirmError?: string;
+}) {
+  if (!canShowConfirm || !result.canCreate) return null;
+
+  return (
+    <div className="agent-confirm-panel">
+      <div>
+        <strong>结果确认</strong>
+        <p>{confirmed ? "人群协议已提交，并写入长期记忆。" : "校验信息已通过，可以确认创建人群。"}</p>
+        {confirmError && <span>长期记忆写入失败：{confirmError}</span>}
+      </div>
+      <Button
+        disabled={confirmed || isConfirming}
+        icon={<CheckCircleOutlined />}
+        loading={isConfirming}
+        onClick={onConfirmCreateCrowd}
+        type="primary"
+      >
+        {confirmed ? "已创建" : "确认创建人群"}
+      </Button>
+    </div>
+  );
+}
+
+function RuntimeResultPreview({
+  result,
+  onConfirmCreateCrowd,
+  isConfirming,
+  confirmed,
+  confirmError,
+}: {
+  result: MainAgentResult;
+  onConfirmCreateCrowd?: () => void;
+  isConfirming?: boolean;
+  confirmed?: boolean;
+  confirmError?: string;
+}) {
+  if (result.intent !== "tag_crowd") return null;
+
+  return (
+    <div className="agent-runtime-result-preview">
+      <ResultLogicPreview result={result} />
+      <ResultConfirmPanel
+        canShowConfirm
+        confirmed={confirmed}
+        confirmError={confirmError}
+        isConfirming={isConfirming}
+        onConfirmCreateCrowd={onConfirmCreateCrowd}
+        result={result}
+      />
+    </div>
+  );
 }
 
 function RuntimeCodeBox({ data }: { data: unknown }) {
@@ -167,7 +327,25 @@ function RuntimeStepList({ steps }: { steps?: AgentRuntimeComponent["steps"] }) 
   );
 }
 
-function RuntimeComponentCard({ component }: { component: AgentRuntimeComponent }) {
+function RuntimeComponentCard({
+  component,
+  result,
+  onConfirmCreateCrowd,
+  isConfirming,
+  confirmed,
+  confirmError,
+  showFinalResultPreview,
+}: {
+  component: AgentRuntimeComponent;
+  result?: MainAgentResult | null;
+  onConfirmCreateCrowd?: () => void;
+  isConfirming?: boolean;
+  confirmed?: boolean;
+  confirmError?: string;
+  showFinalResultPreview?: boolean;
+}) {
+  const isFinalResultComponent = showFinalResultPreview && component.type === "result" && component.id === "result" && result;
+
   return (
     <section className={`agent-runtime-card ${component.type}`}>
       <header>
@@ -196,6 +374,15 @@ function RuntimeComponentCard({ component }: { component: AgentRuntimeComponent 
           <RuntimeCodeBox data={component.input} />
         </div>
       )}
+      {isFinalResultComponent && (
+        <RuntimeResultPreview
+          confirmed={confirmed}
+          confirmError={confirmError}
+          isConfirming={isConfirming}
+          onConfirmCreateCrowd={onConfirmCreateCrowd}
+          result={result}
+        />
+      )}
       {component.output && (
         <div className="agent-runtime-io">
           <span>Output</span>
@@ -215,6 +402,31 @@ interface RuntimeEventLog {
   status?: string;
 }
 
+interface HistorySessionItem {
+  sessionId: string;
+  title: string;
+  latestMessage: string;
+  workingInput: string;
+  latestResult: MainAgentResult | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function normalizeAgentSession(data: unknown, fallback: AgentSessionState): AgentSessionState {
+  const source = (data ?? {}) as Partial<AgentSessionState>;
+  return {
+    sessionId: typeof source.sessionId === "string" ? source.sessionId : fallback.sessionId,
+    userId: typeof source.userId === "string" ? source.userId : fallback.userId,
+    sceneId: typeof source.sceneId === "string" ? source.sceneId : fallback.sceneId,
+    messages: Array.isArray(source.messages) ? source.messages : [],
+    workingInput: typeof source.workingInput === "string" ? source.workingInput : "",
+    pendingSlots: Array.isArray(source.pendingSlots) ? source.pendingSlots : [],
+    latestResult: source.latestResult ?? null,
+    activeTraceId: source.activeTraceId,
+    traces: Array.isArray(source.traces) ? source.traces : [],
+  };
+}
+
 function RuntimePanel({
   state,
   components,
@@ -222,6 +434,11 @@ function RuntimePanel({
   events,
   isReplaying,
   onReplay,
+  result,
+  onConfirmCreateCrowd,
+  isConfirming,
+  confirmed,
+  confirmError,
 }: {
   state: AgentStatePayload | null;
   components: AgentRuntimeComponent[];
@@ -229,9 +446,15 @@ function RuntimePanel({
   events: RuntimeEventLog[];
   isReplaying: boolean;
   onReplay: () => void;
+  result?: MainAgentResult | null;
+  onConfirmCreateCrowd?: () => void;
+  isConfirming?: boolean;
+  confirmed?: boolean;
+  confirmError?: string;
 }) {
   const status = state?.status ?? "pending";
   const meta = runtimeStatusMeta[status];
+  const showFinalResultPreview = status === "done";
 
   return (
     <div className="agent-runtime-panel">
@@ -262,7 +485,21 @@ function RuntimePanel({
                   <strong>{event.title}</strong>
                   <p>{event.detail}</p>
                 </div>
-                {event.status && <Tag color={event.status === "output-error" ? "error" : event.status === "done" ? "success" : "processing"}>{event.status}</Tag>}
+                {event.status && (
+                  <Tag
+                    color={
+                      event.status === "output-error"
+                        ? "error"
+                        : event.status === "needs-input"
+                          ? "warning"
+                          : event.status === "done"
+                            ? "success"
+                            : "processing"
+                    }
+                  >
+                    {event.status}
+                  </Tag>
+                )}
               </div>
             ))}
           </div>
@@ -285,7 +522,16 @@ function RuntimePanel({
       {components.length > 0 && (
         <div className="agent-runtime-components">
           {components.map((component) => (
-            <RuntimeComponentCard component={component} key={component.id} />
+            <RuntimeComponentCard
+              component={component}
+              confirmed={confirmed}
+              confirmError={confirmError}
+              isConfirming={isConfirming}
+              key={component.id}
+              onConfirmCreateCrowd={onConfirmCreateCrowd}
+              result={result}
+              showFinalResultPreview={showFinalResultPreview}
+            />
           ))}
         </div>
       )}
@@ -300,8 +546,6 @@ function ResultInspector({
   result: MainAgentResult;
   onPatchBrand?: (nodeId: string, brand: string) => void;
 }) {
-  const completion = result.canCreate ? 100 : Math.max(28, 100 - result.missingSlots.length * 24);
-
   return (
     <div className="agent-response">
       <div className="agent-metric-strip">
@@ -413,11 +657,6 @@ function ResultInspector({
           <pre>{JSON.stringify(result.structuredOutput, null, 2)}</pre>
         </div>
       </details>
-
-      <div className="agent-completion">
-        <span>创建就绪度</span>
-        <Progress percent={completion} status={result.canCreate ? "success" : "active"} />
-      </div>
     </div>
   );
 }
@@ -437,15 +676,28 @@ function MessageContent({
     <div className="agent-bubble-content">
       {traceId && <Tag color="blue">traceId: {traceId}</Tag>}
       <p>{content}</p>
-      {result && <ResultInspector onPatchBrand={onPatchBrand} result={result} />}
+      {result?.missingSlots.length ? (
+        <div className="agent-missing-slots">
+          <strong>需要补充</strong>
+          <span>{result.missingSlots.join("、")}</span>
+        </div>
+      ) : null}
+      {result && result.intent !== "unknown" && (
+        <ResultInspector
+          onPatchBrand={onPatchBrand}
+          result={result}
+        />
+      )}
     </div>
   );
 }
 
-export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
+export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: () => void }) {
   const [session, setSession] = useState<AgentSessionState>(() => createAgentSession());
   const [draft, setDraft] = useState("");
   const [confirmed, setConfirmed] = useState(false);
+  const [isConfirming, setIsConfirming] = useState(false);
+  const [confirmError, setConfirmError] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [streamPreview, setStreamPreview] = useState("");
   const [agentState, setAgentState] = useState<AgentStatePayload | null>(null);
@@ -456,12 +708,19 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
   const [runtimeEvents, setRuntimeEvents] = useState<RuntimeEventLog[]>([]);
   const [replayIndex, setReplayIndex] = useState<number | null>(null);
   const [isReplaying, setIsReplaying] = useState(false);
+  const [historySessions, setHistorySessions] = useState<HistorySessionItem[]>([]);
+  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
   const activeRequestRef = useRef<AbortController | null>(null);
 
   const latestResult = session.latestResult;
+  const sessionMessages = session.messages ?? [];
+  const sessionPendingSlots = session.pendingSlots ?? [];
+  const sessionTraces = session.traces ?? [];
+  const latestResultMessageId = [...sessionMessages].reverse().find((message) => message.result)?.id;
   const displayedRuntimeEvents = replayIndex === null ? runtimeEvents : runtimeEvents.slice(0, replayIndex);
   const shouldShowRuntimePanel = isThinking || Boolean(failedInput) || runtimeEvents.length > 0;
-  const activeTrace = session.traces?.find((trace) => trace.traceId === session.activeTraceId);
+  const activeTrace = sessionTraces.find((trace) => trace.traceId === session.activeTraceId);
 
   useEffect(() => {
     function updateOnlineState() {
@@ -477,8 +736,43 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
     };
   }, []);
 
+  useEffect(() => {
+    void loadHistory();
+  }, []);
+
+  async function loadHistory() {
+    setIsHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const data = await getHistory({
+        userId: session.userId,
+        sceneId: session.sceneId,
+        limit: 20,
+      });
+      setHistorySessions(data as HistorySessionItem[]);
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : "历史会话加载失败");
+    } finally {
+      setIsHistoryLoading(false);
+    }
+  }
+
+  function clearRuntimeState() {
+    setConfirmed(false);
+    setConfirmError("");
+    setStreamPreview("");
+    setAgentState(null);
+    setRuntimeComponents([]);
+    setRuntimeEvents([]);
+    setReplayIndex(null);
+    setIsReplaying(false);
+    setPendingUserInput("");
+    setFailedInput("");
+  }
+
   function patchSessionBrand(nodeId: string, brand: string) {
     setConfirmed(false);
+    setConfirmError("");
     setSession((prev) => ({
       ...prev,
       latestResult: prev.latestResult ? patchResultBrand(prev.latestResult, nodeId, brand) : prev.latestResult,
@@ -530,17 +824,24 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
 
   const bubbleItems = useMemo<BubbleItemType[]>(
     () => [
-      {
-        key: "welcome",
-        role: "ai",
-        content: (
-          <MessageContent content="你好，我可以把自然语言圈人需求拆解成主 Agent 路由、子 Agent 解析和最终圈人协议。你可以直接输入需求，或点击下方示例开始。" />
-        ),
-      },
-      ...session.messages.map<BubbleItemType>((message) => ({
+      // {
+      //   key: "welcome",
+      //   role: "ai",
+      //   content: (
+      //     <MessageContent content="你好，我可以把自然语言圈人需求拆解成主 Agent 路由、子 Agent 解析和最终圈人协议。你可以直接输入需求，或点击下方示例开始。" />
+      //   ),
+      // },
+      ...sessionMessages.map<BubbleItemType>((message) => ({
         key: message.id,
         role: message.role === "assistant" ? "ai" : "user",
-        content: <MessageContent content={message.content} onPatchBrand={patchSessionBrand} result={message.result} traceId={message.traceId} />,
+        content: (
+          <MessageContent
+            content={message.content}
+            onPatchBrand={patchSessionBrand}
+            result={message.result}
+            traceId={message.traceId}
+          />
+        ),
       })),
       ...(pendingUserInput
         ? [
@@ -561,9 +862,14 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
               content: (
                 <RuntimePanel
                   components={runtimeComponents}
+                  confirmed={confirmed}
+                  confirmError={confirmError}
                   events={displayedRuntimeEvents}
+                  isConfirming={isConfirming}
                   isReplaying={isReplaying}
+                  onConfirmCreateCrowd={confirmCreateCrowd}
                   onReplay={replayRuntimeEvents}
+                  result={latestResult}
                   state={agentState}
                   streamPreview={streamPreview}
                 />
@@ -580,45 +886,43 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
       isThinking,
       pendingUserInput,
       runtimeComponents,
-      session.messages,
+      sessionMessages,
       shouldShowRuntimePanel,
       streamPreview,
     ],
   );
 
   async function sendToServer(content: string) {
+    const shouldRenderRuntime = isLikelyCrowdRequest(content);
     setConfirmed(false);
+    setConfirmError("");
     setIsThinking(true);
     setPendingUserInput(content);
     setFailedInput("");
-    setAgentState({
-      status: "pending",
-      label: "Pending",
-      description: "输入已提交，等待 mock SSE 返回状态事件。",
-    });
-    setRuntimeComponents([
-      {
-        id: "request",
-        type: "queue",
-        label: "请求队列",
-        status: "pending",
-        items: [
-          { title: "接收用户输入", status: "completed" },
-          { title: "等待 Agent Runtime 分配执行节点", status: "pending" },
-          { title: "生成结构化圈人协议", status: "pending" },
-        ],
-      },
-    ]);
-    setRuntimeEvents([
-      {
-        id: `evt_${Date.now().toString(36)}_local`,
-        at: Date.now(),
-        kind: "state",
-        title: "本地提交",
-        detail: "用户输入已进入前端发送队列，等待 SSE 连接。",
-        status: "pending",
-      },
-    ]);
+    setAgentState(
+      shouldRenderRuntime
+        ? {
+            status: "pending",
+            label: "Pending",
+            description: "输入已提交，等待 mock SSE 返回状态事件。",
+          }
+        : null,
+    );
+    setRuntimeComponents([]);
+    setRuntimeEvents(
+      shouldRenderRuntime
+        ? [
+            {
+              id: `evt_${Date.now().toString(36)}_local`,
+              at: Date.now(),
+              kind: "state",
+              title: "本地提交",
+              detail: "用户输入已进入前端发送队列，等待 SSE 连接。",
+              status: "pending",
+            },
+          ]
+        : [],
+    );
     setReplayIndex(null);
     setIsReplaying(false);
     setStreamPreview("");
@@ -666,6 +970,7 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
         },
         (sseEvent) => {
           if (sseEvent.event === "state") {
+            if (!shouldRenderRuntime) return;
             setAgentState(sseEvent.data);
             appendRuntimeEvent({
               kind: "state",
@@ -675,6 +980,8 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
             });
           }
           if (sseEvent.event === "component") {
+            if (!shouldRenderRuntime) return;
+            if (sseEvent.data.id === "request") return;
             setRuntimeComponents((prev) => {
               const next = prev.filter((component) => component.id !== sseEvent.data.id);
               return [...next, sseEvent.data];
@@ -687,18 +994,27 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
             });
           }
           if (sseEvent.event === "token") {
+            if (!shouldRenderRuntime) return;
             setStreamPreview((prev) => `${prev}${sseEvent.data.token}`);
           }
           if (sseEvent.event === "result") {
             setSession(sseEvent.data.session);
             setPendingUserInput("");
             setFailedInput("");
-            appendRuntimeEvent({
-              kind: "result",
-              title: "结构化结果返回",
-              detail: `session 已更新，当前路由：${sseEvent.data.result.intentLabel}。`,
-              status: sseEvent.data.result.canCreate ? "output-available" : "output-error",
-            });
+            if (sseEvent.data.result.intent !== "unknown") {
+              setRuntimeComponents((prev) => {
+                const next = prev.filter((component) => component.id !== requestQueueComponent.id);
+                return [requestQueueComponent, ...next];
+              });
+            }
+            if (shouldRenderRuntime) {
+              appendRuntimeEvent({
+                kind: "result",
+                title: "结构化结果返回",
+                detail: `session 已更新，当前路由：${sseEvent.data.result.intentLabel}。`,
+                status: sseEvent.data.result.canCreate || sseEvent.data.result.intent === "unknown" ? "output-available" : "needs-input",
+              });
+            }
           }
           if (sseEvent.event === "error") {
             setAgentState({
@@ -715,6 +1031,7 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
             });
           }
           if (sseEvent.event === "done") {
+            if (!shouldRenderRuntime) return;
             setAgentState((prev) => ({
               status: "done",
               label: "SSE 完成",
@@ -730,6 +1047,7 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
         },
         { signal: controller.signal },
       );
+      await loadHistory();
     } catch (error) {
       if (controller.signal.aborted) return;
       const message = error instanceof Error ? error.message : "SSE 连接中断";
@@ -788,16 +1106,71 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
   function resetSession() {
     setSession(createAgentSession());
     setDraft("");
-    setConfirmed(false);
-    setStreamPreview("");
-    setAgentState(null);
-    setRuntimeComponents([]);
-    setRuntimeEvents([]);
-    setReplayIndex(null);
-    setIsReplaying(false);
-    setPendingUserInput("");
-    setFailedInput("");
+    clearRuntimeState();
   }
+
+  async function openHistorySession(sessionId: string) {
+    if (sessionId === session.sessionId || isThinking) return;
+    setIsHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const data = await getHistory({
+        userId: session.userId,
+        sceneId: session.sceneId,
+        sessionId,
+      });
+      if (!data) {
+        setHistoryError("没有找到这条历史会话");
+        return;
+      }
+      setSession((prev) => normalizeAgentSession(data, prev));
+      setDraft("");
+      clearRuntimeState();
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : "历史会话加载失败");
+    } finally {
+      setIsHistoryLoading(false);
+    }
+  }
+
+  async function confirmCreateCrowd() {
+    if (!latestResult?.canCreate || isConfirming) return;
+    setIsConfirming(true);
+    setConfirmError("");
+    try {
+      await confirmCrowdMemory({
+        sessionId: session.sessionId,
+        userId: session.userId,
+        sceneId: session.sceneId,
+      });
+      setConfirmed(true);
+    } catch (error) {
+      setConfirmed(false);
+      setConfirmError(error instanceof Error ? error.message : "确认创建失败");
+    } finally {
+      setIsConfirming(false);
+    }
+  }
+
+  const conversationItems = useMemo(
+    () => [
+      {
+        key: session.sessionId,
+        label: latestResult ? latestResult.intentLabel : "当前圈人会话",
+        icon: <RobotOutlined />,
+        group: "进行中",
+      },
+      ...historySessions
+        .filter((item) => item.sessionId !== session.sessionId)
+        .map((item) => ({
+          key: item.sessionId,
+          label: item.title || item.latestResult?.intentLabel || "历史会话",
+          icon: <FieldTimeOutlined />,
+          group: "历史会话",
+        })),
+    ],
+    [historySessions, latestResult, session.sessionId],
+  );
 
   return (
     <ConfigProvider
@@ -818,9 +1191,7 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
               <h1>自然语言圈人工作台</h1>
             </div>
             <Space>
-              <Tooltip title="保留当前窗口，打开辅助材料">
-                <Button onClick={onShowResume}>查看简历</Button>
-              </Tooltip>
+
               <Button icon={<PlusOutlined />} onClick={resetSession}>
                 新会话
               </Button>
@@ -835,26 +1206,27 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
               </div>
               <Conversations
                 activeKey={session.sessionId}
-                items={[
-                  {
-                    key: session.sessionId,
-                    label: latestResult ? latestResult.intentLabel : "当前圈人会话",
-                    icon: <RobotOutlined />,
-                    group: "进行中",
-                  },
-                ]}
+                items={conversationItems}
                 groupable
+                onActiveChange={openHistorySession}
                 className="agent-conversations"
                 creation={{ onClick: resetSession, label: "新建圈人会话" }}
               />
+              <div className="agent-history-meta">
+                <span>{isHistoryLoading ? "历史加载中" : `${historySessions.length} 条历史会话`}</span>
+                <Button loading={isHistoryLoading} onClick={() => void loadHistory()} size="small">
+                  刷新
+                </Button>
+              </div>
+              {historyError && <p className="agent-history-error">{historyError}</p>}
 
               <div className="agent-state-panel">
                 <span>多轮状态</span>
-                <strong>{session.pendingSlots.length ? "等待补充参数" : "可继续输入"}</strong>
-                <p>历史消息：{session.messages.length}</p>
-                <p>待补充：{session.pendingSlots.length ? session.pendingSlots.join("、") : "无"}</p>
+                <strong>{sessionPendingSlots.length ? "等待补充参数" : "可继续输入"}</strong>
+                <p>历史消息：{sessionMessages.length}</p>
+                <p>待补充：{sessionPendingSlots.length ? sessionPendingSlots.join("、") : "无"}</p>
                 <p>当前 traceId：{session.activeTraceId ?? "无"}</p>
-                <p>Trace 数量：{session.traces?.length ?? 0}</p>
+                <p>Trace 数量：{sessionTraces.length}</p>
                 <p>DAG：{activeTrace ? `${activeTrace.nodes.length} nodes / ${activeTrace.edges.length} edges` : "无"}</p>
                 <p className={isOnline ? "agent-online" : "agent-offline"}>
                   <WifiOutlined /> SSE 网络：{isOnline ? "在线" : "离线"}
@@ -880,7 +1252,9 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
                   </div>
                   <p>输入自然语言需求，SSE 会实时流式返回推理片段和结构化圈人结果。</p>
                 </div>
-                {latestResult && <Tag color={latestResult.canCreate ? "success" : "warning"}>{latestResult.canCreate ? "可创建" : "需补充"}</Tag>}
+                {latestResult && latestResult.intent !== "unknown" && (
+                  <Tag color={latestResult.canCreate ? "success" : "warning"}>{latestResult.canCreate ? "可创建" : "需补充"}</Tag>
+                )}
               </div>
 
               <Prompts
@@ -935,22 +1309,18 @@ export function AgentDemo({ onShowResume }: { onShowResume: () => void }) {
                 className="agent-sender"
               />
 
-              <div className="agent-actions">
-                <div>
-                  {confirmed && <span className="agent-success">已创建人群：协议已提交，等待下游任务调度。</span>}
-                  {failedInput && <span className="agent-warning-inline">本轮 SSE 中断，已保留输入和状态。</span>}
-                </div>
-                <Space>
-                  {failedInput && (
+              {failedInput && (
+                <div className="agent-actions">
+                  <div>
+                    <span className="agent-warning-inline">本轮 SSE 中断，已保留输入和状态。</span>
+                  </div>
+                  <Space>
                     <Button disabled={!isOnline || isThinking} onClick={retryFailedInput}>
                       重试本轮
                     </Button>
-                  )}
-                  <Button type="primary" icon={<CheckCircleOutlined />} disabled={!latestResult?.canCreate} onClick={() => setConfirmed(true)}>
-                    确认创建人群
-                  </Button>
-                </Space>
-              </div>
+                  </Space>
+                </div>
+              )}
             </section>
           </section>
         </main>

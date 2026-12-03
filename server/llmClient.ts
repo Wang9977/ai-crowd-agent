@@ -1,6 +1,13 @@
+import { fetchWithPolicy, recordDegradation } from "./runtimePolicy";
+
 export interface LLMNormalizeResult {
   normalizedInput: string;
   reasoning: string;
+  usedModel: boolean;
+}
+
+export interface LLMChatResult {
+  answer: string;
   usedModel: boolean;
 }
 
@@ -120,7 +127,9 @@ export async function normalizeWithLLM(input: string, context: string, onToken?:
   }
   const endpoint = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
 
-  const response = await fetch(endpoint, {
+  let response: Response;
+  try {
+    response = await fetchWithPolicy("llm", endpoint, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -143,7 +152,12 @@ export async function normalizeWithLLM(input: string, context: string, onToken?:
         },
       ],
     }),
-  });
+    }, { retryUnsafe: true });
+  } catch (error) {
+    recordDegradation("llm", error instanceof Error ? error.message : "unknown_error");
+    const mockPayload = buildMockNormalizePayload(input, context);
+    return { ...mockPayload, reasoning: "大模型调用超时或不可用，已降级为本地确定性归一化。" };
+  }
 
   if (!response.ok) {
     return {
@@ -159,6 +173,62 @@ export async function normalizeWithLLM(input: string, context: string, onToken?:
   return {
     normalizedInput: parsed?.normalizedInput || input,
     reasoning: parsed?.reasoning || "模型完成语义归一化。",
+    usedModel: true,
+  };
+}
+
+export async function chatWithLLM(input: string, context: string, onToken?: (token: string) => void): Promise<LLMChatResult> {
+  const apiKey = process.env.DASHSCOPE_API_KEY;
+  const baseUrl = process.env.DASHSCOPE_BASE_URL ?? "";
+  const model = process.env.DASHSCOPE_MODEL ?? "qwen3.8-max";
+
+  if (!apiKey || !baseUrl) {
+    const answer = "你好，我是 AI 圈人 Agent。除了帮你创建人群，也可以回答一些产品使用和业务规则问题。";
+    onToken?.(answer);
+    return { answer, usedModel: false };
+  }
+
+  let response: Response;
+  try {
+    response = await fetchWithPolicy("llm", `${baseUrl.replace(/\/$/, "")}/chat/completions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model,
+      stream: true,
+      enable_thinking: true,
+      temperature: 0.6,
+      messages: [
+        {
+          role: "system",
+          content:
+            "你是京东零售 AI 圈人 Agent 的通用助手。当前用户输入不是创建人群需求时，直接自然回复。不要输出圈人协议，不要假装已创建人群；如果用户想创建人群，引导他说清人群目标、行为、时间、品牌或类目。",
+        },
+        {
+          role: "user",
+          content: `历史上下文：${context || "无"}\n用户输入：${input}`,
+        },
+      ],
+    }),
+    }, { retryUnsafe: true });
+  } catch (error) {
+    recordDegradation("llm", error instanceof Error ? error.message : "unknown_error");
+    return { answer: "模型服务暂时不可用。你可以继续描述圈选目标，我会保留当前上下文。", usedModel: false };
+  }
+
+  if (!response.ok) {
+    return {
+      answer: `大模型接口失败：${response.status} ${response.statusText}。你可以继续描述想圈选的人群目标，我会帮你生成协议。`,
+      usedModel: false,
+    };
+  }
+
+  const answer = await readOpenAICompatibleStream(response, onToken);
+  return {
+    answer: answer || "我在，你可以继续说。",
     usedModel: true,
   };
 }

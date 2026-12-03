@@ -1,5 +1,7 @@
 import type { AgentSessionState, MainAgentResult } from "./types";
 
+const agentApiBaseUrl = (import.meta.env?.VITE_AGENT_API_BASE_URL ?? "http://127.0.0.1:8787").replace(/\/$/, "");
+
 export type AgentRuntimeStatus =
   | "submitted"
   | "pending"
@@ -7,10 +9,11 @@ export type AgentRuntimeStatus =
   | "input-available"
   | "running"
   | "output-available"
+  | "needs-input"
   | "output-error"
   | "done";
 
-export type AgentComponentStatus = "pending" | "active" | "running" | "complete" | "completed" | AgentRuntimeStatus;
+export type AgentComponentStatus = "pending" | "active" | "running" | "completed" | AgentRuntimeStatus;
 
 export interface AgentRuntimeStep {
   title: string;
@@ -62,7 +65,7 @@ export async function sendAgentMessageSSE(
   onEvent: (event: AgentSSEEvent) => void,
   options?: { signal?: AbortSignal },
 ) {
-  const response = await fetch("http://127.0.0.1:8787/api/agent/chat/stream", {
+  const response = await fetch(`${agentApiBaseUrl}/api/agent/chat/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -94,4 +97,32 @@ export async function sendAgentMessageSSE(
     const event = parseSSEBlock(buffer);
     if (event) onEvent(event);
   }
+}
+
+export async function confirmCrowdMemory(payload: { sessionId: string; userId?: string; sceneId?: string }) {
+  const response = await fetch(`${agentApiBaseUrl}/api/agent/memory/confirm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json()) as { ok: boolean; id?: string; reason?: string };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.reason ?? `Confirm memory failed: ${response.status}`);
+  }
+  return data;
+}
+
+export async function getHistory(payload: { userId?: string; sceneId?: string; limit?: number; sessionId?: string }) {
+  const params = new URLSearchParams();
+  if (payload.userId) params.set("userId", payload.userId);
+  if (payload.sceneId) params.set("sceneId", payload.sceneId);
+  if (payload.limit) params.set("limit", String(payload.limit));
+  if (payload.sessionId) params.set("sessionId", payload.sessionId);
+
+  const response = await fetch(`${agentApiBaseUrl}/api/agent/history?${params.toString()}`);
+  const data = (await response.json()) as { ok: boolean; data: unknown; reason?: string };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.reason ?? `Get history failed: ${response.status}`);
+  }
+  return data.data;
 }

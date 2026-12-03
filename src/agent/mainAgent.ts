@@ -1,6 +1,7 @@
 import type { AgentRequest, CrowdIntent, MainAgentResult } from "./types";
 import { modelCrowdCapabilities, presetCrowdSkills } from "./data/catalog";
 import { estimateCrowdSize } from "./services/crowdService";
+import { validateAgentResult } from "./services/resultPolicy";
 import { runModelCrowdAgent } from "./subagents/modelCrowdAgent";
 import { runPresetCrowdSkillAgent } from "./subagents/presetCrowdSkillAgent";
 import { runTagCrowdAgent } from "./subagents/tagCrowdAgent";
@@ -14,7 +15,7 @@ function classifyIntent(input: string): CrowdIntent {
   if (presetCrowdSkills.some((item) => includesAny(input, [item.label, ...item.aliases]))) {
     return "preset_skill";
   }
-  if (includesAny(input, ["圈", "人群", "用户", "会员", "浏览", "购买", "加购", "偏好", "活跃", "城市"])) {
+  if (includesAny(input, ["圈选", "圈一批", "创建人群", "新建人群", "找一批", "筛选", "人群", "浏览", "购买", "加购", "偏好", "活跃", "城市", "品类", "手机"])) {
     return "tag_crowd";
   }
   return "unknown";
@@ -25,7 +26,7 @@ function intentLabel(intent: CrowdIntent) {
     tag_crowd: "标签圈人子 Agent",
     model_crowd: "算法模型圈人子 Agent",
     preset_skill: "固定标签组合 Skill Agent",
-    unknown: "待澄清",
+    unknown: "闲聊回复",
   }[intent];
 }
 
@@ -49,25 +50,33 @@ export async function runMainCrowdAgent(request: AgentRequest): Promise<MainAgen
           ? await runTagCrowdAgent(request)
           : {
               handledBy: "unknown" as const,
-              answer: "请描述你想圈选的人群目标，例如：近 60 天浏览但近 30 天未购买小米手机的用户。",
+              answer: "你好，我是 AI 圈人 Agent。你可以问我有哪些功能，也可以直接描述想创建的人群需求。",
               dsl: [],
               conditions: [],
+              condition: [],
               protocol: [],
-              missingSlots: ["圈选目标"],
-              ui: [{ componentType: "slotQuestion" as const, payload: { missingSlots: ["圈选目标"] } }],
-              trace: [],
+              missingSlots: [],
+              ui: [{ componentType: "resultCard" as const, payload: { title: "闲聊回复", input: request.input } }],
+              trace: [
+                {
+                  agent: "ChatAgent" as const,
+                  node: "非圈人需求闲聊回复",
+                  status: "warning" as const,
+                  detail: "本地备用链路未识别为创建人群需求，返回通用助手回复。",
+                },
+              ],
             };
 
-  const canCreate = subResult.missingSlots.length === 0 && (subResult.protocol.length > 0 || intent !== "tag_crowd");
+  const validation = validateAgentResult(intent, subResult);
   const estimatedUsers = estimateCrowdSize(subResult.protocol);
 
   return {
     ...subResult,
     intent,
     intentLabel: intentLabel(intent),
-    needConfirm: true,
-    canCreate,
-    warnings: canCreate ? [] : ["不会静默创建人群，需要用户补充或确认。"],
+    needConfirm: intent !== "unknown",
+    canCreate: validation.canCreate,
+    warnings: validation.warnings,
     ui: [
       {
         componentType: "intentCard",
@@ -79,8 +88,9 @@ export async function runMainCrowdAgent(request: AgentRequest): Promise<MainAgen
     structuredOutput: {
       intent,
       route: intentLabel(intent),
-      needConfirm: true,
+      needConfirm: intent !== "unknown",
       dsl: subResult.dsl,
+      condition: subResult.condition,
       protocol: subResult.protocol,
       missingSlots: subResult.missingSlots,
     },

@@ -1,12 +1,16 @@
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { modelCrowdCapabilities, presetCrowdSkills } from "../src/agent/data/catalog";
 import { estimateCrowdSize } from "../src/agent/services/crowdService";
+import { validateAgentResult } from "../src/agent/services/resultPolicy";
 import { runModelCrowdAgent } from "../src/agent/subagents/modelCrowdAgent";
 import { runPresetCrowdSkillAgent } from "../src/agent/subagents/presetCrowdSkillAgent";
 import { runTagCrowdAgent } from "../src/agent/subagents/tagCrowdAgent";
 import type { AgentRequest, AgentTraceStep, CrowdIntent, MainAgentResult, SubAgentResult } from "../src/agent/types";
 import { includesAny } from "../src/agent/utils/text";
-import { normalizeWithLLM } from "./llmClient";
+import { resolveBrandCategory } from "./brandCategoryService";
+import { chatWithLLM, normalizeWithLLM } from "./llmClient";
+import { prepareTagAccessContext } from "./tagAccessService";
+import { runtimePolicy } from "./runtimePolicy";
 
 type EmitEvent = (event: { event: "state" | "component" | "token" | "trace"; data: unknown }) => void;
 
@@ -61,7 +65,7 @@ const GraphState = Annotation.Root({
   }),
 });
 
-function classifyIntent(input: string): CrowdIntent {
+export function classifyCrowdIntent(input: string): CrowdIntent {
   if (!input.trim()) return "unknown";
   if (modelCrowdCapabilities.some((item) => includesAny(input, [item.label, ...item.aliases, "模型", "算法", "预测"]))) {
     return "model_crowd";
@@ -69,7 +73,7 @@ function classifyIntent(input: string): CrowdIntent {
   if (presetCrowdSkills.some((item) => includesAny(input, [item.label, ...item.aliases]))) {
     return "preset_skill";
   }
-  if (includesAny(input, ["圈", "人群", "用户", "会员", "浏览", "购买", "加购", "偏好", "活跃", "城市", "品类"])) {
+  if (includesAny(input, ["圈选", "圈一批", "创建人群", "新建人群", "找一批", "筛选", "人群", "浏览", "购买", "加购", "偏好", "活跃", "城市", "品类", "手机"])) {
     return "tag_crowd";
   }
   return "unknown";
@@ -80,7 +84,7 @@ function intentLabel(intent: CrowdIntent) {
     tag_crowd: "标签圈人子 Agent",
     model_crowd: "算法模型圈人子 Agent",
     preset_skill: "固定标签组合 Skill Agent",
-    unknown: "待澄清",
+    unknown: "闲聊回复",
   }[intent];
 }
 
@@ -90,10 +94,32 @@ function unknownResult(input: string): SubAgentResult {
     answer: "请描述你想圈选的人群目标，例如：近 60 天浏览但近 30 天未购买小米手机的用户。",
     dsl: [],
     conditions: [],
+    condition: [],
     protocol: [],
     missingSlots: input ? ["合法圈人意图"] : ["圈选目标"],
     ui: [{ componentType: "slotQuestion", payload: { missingSlots: ["圈选目标"] } }],
     trace: [],
+  };
+}
+
+function chatResult(input: string, answer: string, usedModel: boolean): SubAgentResult {
+  return {
+    handledBy: "unknown",
+    answer,
+    dsl: [],
+    conditions: [],
+    condition: [],
+    protocol: [],
+    missingSlots: [],
+    ui: [{ componentType: "resultCard", payload: { title: "闲聊回复", input, answer } }],
+    trace: [
+      {
+        agent: "ChatAgent",
+        node: "非圈人需求闲聊回复",
+        status: usedModel ? "success" : "warning",
+        detail: usedModel ? "未识别为创建人群需求，已交由大模型自然回复。" : "未配置可用大模型，返回本地兜底回复。",
+      },
+    ],
   };
 }
 
@@ -108,16 +134,18 @@ function toRequest(state: typeof GraphState.State): AgentRequest {
 
 function buildFinalResult(state: typeof GraphState.State): MainAgentResult {
   const subResult = state.subResult ?? unknownResult(state.finalInput || state.input);
-  const canCreate = subResult.missingSlots.length === 0 && (subResult.protocol.length > 0 || state.intent !== "tag_crowd");
+  const validation = validateAgentResult(state.intent, subResult, {
+    lowConfidenceThreshold: runtimePolicy.lowConfidenceThreshold,
+  });
   const estimatedUsers = estimateCrowdSize(subResult.protocol);
 
   return {
     ...subResult,
     intent: state.intent,
     intentLabel: state.intentLabel,
-    needConfirm: true,
-    canCreate,
-    warnings: canCreate ? [] : ["不会静默创建人群，需要用户补充或确认。"],
+    needConfirm: state.intent !== "unknown",
+    canCreate: validation.canCreate,
+    warnings: validation.warnings,
     ui: [
       {
         componentType: "intentCard",
@@ -129,8 +157,9 @@ function buildFinalResult(state: typeof GraphState.State): MainAgentResult {
     structuredOutput: {
       intent: state.intent,
       route: state.intentLabel,
-      needConfirm: true,
+      needConfirm: state.intent !== "unknown",
       dsl: subResult.dsl,
+      condition: subResult.condition,
       protocol: subResult.protocol,
       missingSlots: subResult.missingSlots,
     },
@@ -157,7 +186,7 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
           status: "input-streaming",
           input: { input: state.input, context: state.context || "无" },
           steps: [
-            { title: "创建 tool call 请求", status: "complete" },
+            { title: "创建 tool call 请求", status: "completed" },
             { title: "流式生成归一化参数", status: "active" },
             { title: "返回 normalizedInput", status: "pending" },
           ],
@@ -177,8 +206,8 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
           input: { input: state.input, context: state.context || "无" },
           output: { normalizedInput: normalized.normalizedInput, reasoning: normalized.reasoning },
           steps: [
-            { title: "创建 tool call 请求", status: "complete" },
-            { title: "参数接收完成", status: "complete" },
+            { title: "创建 tool call 请求", status: "completed" },
+            { title: "参数接收完成", status: "completed" },
             { title: "返回 normalizedInput", status: "active" },
           ],
         },
@@ -207,7 +236,7 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
         },
       });
       await mockDelay(240);
-      const intent = classifyIntent(state.finalInput || state.input);
+      const intent = classifyCrowdIntent(state.finalInput || state.input);
       const trace = {
         agent: "MainAgent" as const,
         node: "LangGraph / 意图识别与条件路由",
@@ -222,8 +251,8 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
           label: "执行计划",
           status: "active",
           steps: [
-            { title: "语义归一化", status: "complete" },
-            { title: "意图识别与条件路由", status: "complete" },
+            { title: "语义归一化", status: "completed" },
+            { title: "意图识别与条件路由", status: "completed" },
             { title: `路由到：${intentLabel(intent)}`, status: "active" },
             { title: "输出协议和确认组件", status: "pending" },
           ],
@@ -237,6 +266,7 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
       };
     })
     .addNode("tagCrowdAgent", async (state) => {
+      const tagAccess = await prepareTagAccessContext(state.finalInput || state.input, state.userId, state.sceneId);
       emit({
         event: "component",
         data: {
@@ -244,19 +274,37 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
           type: "tool",
           label: "TagCrowdAgent",
           status: "running",
-          input: { request: state.finalInput || state.input },
+          input: {
+            request: state.finalInput || state.input,
+            tagAccess: {
+              source: tagAccess.source,
+              strategy: tagAccess.strategy,
+              totalAuthorized: tagAccess.totalAuthorized,
+              promptTags: tagAccess.promptTags.map((tag) => tag.label),
+            },
+          },
         },
       });
-      const subResult = await runTagCrowdAgent(toRequest(state));
+      const subResult = await runTagCrowdAgent(
+        { ...toRequest(state), tagAccess },
+        {
+          resolveBehaviorDimension: (context) => resolveBrandCategory(context, state.userId, state.sceneId),
+        },
+      );
       emit({
         event: "component",
         data: {
           id: "sub-agent",
           type: "tool",
           label: "TagCrowdAgent",
-          status: "output-available",
+          status: subResult.missingSlots.length ? "needs-input" : "output-available",
           input: { request: state.finalInput || state.input },
-          output: { conditions: subResult.conditions.length, missingSlots: subResult.missingSlots },
+          output: {
+            conditions: subResult.conditions.length,
+            missingSlots: subResult.missingSlots,
+            authorizedTags: tagAccess.totalAuthorized,
+            promptTags: tagAccess.promptTags.length,
+          },
         },
       });
       return { subResult };
@@ -279,7 +327,7 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
           id: "sub-agent",
           type: "tool",
           label: "ModelCrowdAgent",
-          status: subResult.missingSlots.length ? "output-error" : "output-available",
+          status: subResult.missingSlots.length ? "needs-input" : "output-available",
           input: { request: state.finalInput || state.input },
           output: { protocolNodes: subResult.protocol.length, missingSlots: subResult.missingSlots },
         },
@@ -304,26 +352,40 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
           id: "sub-agent",
           type: "tool",
           label: "PresetCrowdSkillAgent",
-          status: subResult.missingSlots.length ? "output-error" : "output-available",
+          status: subResult.missingSlots.length ? "needs-input" : "output-available",
           input: { request: state.finalInput || state.input },
           output: { protocolNodes: subResult.protocol.length, missingSlots: subResult.missingSlots },
         },
       });
       return { subResult };
     })
-    .addNode("unknownAgent", async (state) => {
+    .addNode("chatAgent", async (state) => {
       emit({
         event: "component",
         data: {
           id: "sub-agent",
           type: "tool",
-          label: "UnknownAgent",
-          status: "output-error",
+          label: "ChatAgent",
+          status: "running",
           input: { request: state.finalInput || state.input },
-          output: { missingSlots: ["合法圈人意图"] },
         },
       });
-      return { subResult: unknownResult(state.finalInput || state.input) };
+      const input = state.finalInput || state.input;
+      const chat = await chatWithLLM(input, state.context, (token) => {
+        emit({ event: "token", data: { token } });
+      });
+      emit({
+        event: "component",
+        data: {
+          id: "sub-agent",
+          type: "tool",
+          label: "ChatAgent",
+          status: "output-available",
+          input: { request: input },
+          output: { usedModel: chat.usedModel },
+        },
+      });
+      return { subResult: chatResult(input, chat.answer, chat.usedModel) };
     })
     .addNode("finalize", async (state) => {
       const result = buildFinalResult(state);
@@ -333,12 +395,12 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
           id: "plan",
           type: "plan",
           label: "执行计划",
-          status: result.canCreate ? "output-available" : "output-error",
+          status: result.canCreate || state.intent === "unknown" ? "output-available" : "needs-input",
           steps: [
-            { title: "语义归一化", status: "complete" },
-            { title: "意图识别与条件路由", status: "complete" },
-            { title: "子 Agent 解析", status: "complete" },
-            { title: result.canCreate ? "输出协议和确认组件" : "输出追问组件", status: "complete" },
+            { title: "语义归一化", status: "completed" },
+            { title: "意图识别与条件路由", status: "completed" },
+            { title: state.intent === "unknown" ? "输出闲聊回复" : "子 Agent 解析", status: "completed" },
+            { title: result.canCreate ? "输出协议和确认组件" : state.intent === "unknown" ? "完成自然语言回复" : "输出追问组件", status: "completed" },
           ],
         },
       });
@@ -353,13 +415,13 @@ export function createCrowdAgentGraph(emit: EmitEvent) {
         tag_crowd: "tagCrowdAgent",
         model_crowd: "modelCrowdAgent",
         preset_skill: "presetCrowdSkillAgent",
-        unknown: "unknownAgent",
+        unknown: "chatAgent",
       },
     )
     .addEdge("tagCrowdAgent", "finalize")
     .addEdge("modelCrowdAgent", "finalize")
     .addEdge("presetCrowdSkillAgent", "finalize")
-    .addEdge("unknownAgent", "finalize")
+    .addEdge("chatAgent", "finalize")
     .addEdge("finalize", END);
 
   return graph.compile();
@@ -370,7 +432,7 @@ export async function runCrowdAgentGraph(
   emit: EmitEvent,
 ) {
   const graph = createCrowdAgentGraph(emit);
-  const output = await graph.invoke(request);
+  const output = await graph.invoke(request, { recursionLimit: runtimePolicy.maxIterations });
   if (!output.result) {
     throw new Error("LangGraph finished without result");
   }

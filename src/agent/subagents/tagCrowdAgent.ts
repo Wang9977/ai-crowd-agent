@@ -3,6 +3,8 @@ import type {
   AgentTraceStep,
   AgentUIBlock,
   AtomicTagDSLNode,
+  BehaviorDimensionResolution,
+  CrowdConditionNode,
   DSLNode,
   OperatorDSLNode,
   ParsedTagCondition,
@@ -18,6 +20,10 @@ type BehaviorDimensions = {
   brand?: string;
   category?: string;
 };
+
+interface TagCrowdAgentOptions {
+  resolveBehaviorDimension?: (context: string) => Promise<BehaviorDimensionResolution | null>;
+}
 
 function toOperator(part: string): OperatorDSLNode | null {
   if (part === "且") return { id: makeId("op", 0), type: "operator", value: "and" };
@@ -49,6 +55,11 @@ function parseBehaviorDimensions(context: string): BehaviorDimensions {
   };
 }
 
+function extractTimeDays(input: string) {
+  const match = input.match(/近\s*(\d+)\s*天|最近\s*(\d+)\s*天|(\d+)\s*天内/);
+  return Number(match?.[1] ?? match?.[2] ?? match?.[3] ?? 30);
+}
+
 function mergeBehaviorContext(context: string, dimensions: BehaviorDimensions) {
   const brand = extractBrand(context) ?? dimensions.brand;
   const category = extractCategory(context) ?? dimensions.category;
@@ -60,7 +71,7 @@ function mergeBehaviorContext(context: string, dimensions: BehaviorDimensions) {
   return `${context.replace(/(?:的)?(?:人|用户|会员)$/, "")}${suffix}`;
 }
 
-function buildLogicDSL(input: string, tags: TagDefinition[], recalledTags: TagDefinition[]) {
+function buildLogicDSL(input: string, authorizedTags: TagDefinition[], promptTags: TagDefinition[]) {
   const parts = splitByLogicWords(input);
   let tagIndex = 0;
   let opIndex = 0;
@@ -79,9 +90,9 @@ function buildLogicDSL(input: string, tags: TagDefinition[], recalledTags: TagDe
       return nodes;
     }
 
-    const tag = matchAuthorizedTag(part, recalledTags) ?? matchAuthorizedTag(part, tags);
+    const tag = matchAuthorizedTag(part, promptTags);
     const recalled = tag ? null : recallHistoricalRule(part);
-    const fallbackTag = recalled ? tags.find((item) => item.tagCode === recalled.tagCode) : null;
+    const fallbackTag = recalled ? promptTags.find((item) => item.tagCode === recalled.tagCode) : null;
     const matchedTag = tag ?? fallbackTag;
     if (!matchedTag) return nodes;
 
@@ -102,7 +113,7 @@ function buildLogicDSL(input: string, tags: TagDefinition[], recalledTags: TagDe
     tagIndex += 1;
     nextNegative = false;
     return nodes;
-  }, []);
+  }, []).filter((node) => node.type !== "tag" || authorizedTags.some((tag) => tag.label === node.tagName));
 }
 
 function findEnumParam(context: string, tag: TagDefinition, paramKey: string) {
@@ -156,7 +167,40 @@ function parseTagParams(node: AtomicTagDSLNode, tag: TagDefinition) {
   return { params, missingSlots, fromKnowledgeBase: Boolean(recalled?.tagCode === tag.tagCode) };
 }
 
-async function parseAtomicTag(node: AtomicTagDSLNode, tags: TagDefinition[]): Promise<ParsedTagCondition> {
+function labelCodeFor(tag: TagDefinition) {
+  return {
+    browse_behavior: 14536,
+    purchase_behavior: 14538,
+    cart_behavior: 14537,
+    user_level: 14601,
+    city_tier: 14602,
+    category_preference: 14603,
+    active_days_30d: 14604,
+  }[tag.tagCode] ?? 0;
+}
+
+function validateBehaviorCondition(params: Record<string, string | number | string[]>) {
+  const missingSlots: string[] = [];
+  if (params.dimension === undefined || params.dimension === null || params.dimension === "") missingSlots.push("行为维度");
+  if (params.time === undefined || params.time === null || params.time === "") missingSlots.push("行为时间");
+  if (params.dimension === 2) {
+    for (const [key, label] of [
+      ["brandCode", "品牌编码"],
+      ["brandName", "品牌名称"],
+      ["cateName", "类目名称"],
+      ["cateCode", "类目编码"],
+    ] as const) {
+      if (params[key] === undefined || params[key] === null || params[key] === "") missingSlots.push(label);
+    }
+  }
+  return missingSlots;
+}
+
+async function parseAtomicTag(
+  node: AtomicTagDSLNode,
+  tags: TagDefinition[],
+  options: TagCrowdAgentOptions,
+): Promise<ParsedTagCondition> {
   const tag = matchAuthorizedTag(node.context, tags) ?? tags.find((item) => item.label === node.tagName);
   if (!tag) {
     return {
@@ -175,7 +219,7 @@ async function parseAtomicTag(node: AtomicTagDSLNode, tags: TagDefinition[]): Pr
 
   const parsed =
     tag.componentType === "behaviorTag"
-      ? await parseBehaviorTag(node, tag)
+      ? await parseBehaviorTag(node, tag, options)
       : await Promise.resolve(parseTagParams(node, tag));
   return {
     nodeId: node.id,
@@ -191,21 +235,32 @@ async function parseAtomicTag(node: AtomicTagDSLNode, tags: TagDefinition[]): Pr
   };
 }
 
-async function parseBehaviorTag(node: AtomicTagDSLNode, tag: TagDefinition) {
-  const [timeRange, dimensions, baseParams] = await Promise.all([
-    Promise.resolve(extractTimeRange(node.context)),
+async function parseBehaviorTag(node: AtomicTagDSLNode, tag: TagDefinition, options: TagCrowdAgentOptions) {
+  const [time, dimensions, baseParams, resolvedDimension] = await Promise.all([
+    Promise.resolve(extractTimeDays(node.context)),
     Promise.resolve(parseBehaviorDimensions(node.context)),
     Promise.resolve(parseTagParams(node, tag)),
+    options.resolveBehaviorDimension?.(node.context) ?? Promise.resolve(null),
   ]);
+
+  const params: Record<string, string | number | string[]> = {
+    ...baseParams.params,
+    labelCode: labelCodeFor(tag),
+    time,
+    timeRange: `${time}d`,
+    ...(dimensions.brand ? { brand: dimensions.brand } : {}),
+    ...(dimensions.category ? { category: dimensions.category } : {}),
+    ...(resolvedDimension?.dimension !== undefined ? { dimension: resolvedDimension.dimension } : {}),
+    ...(resolvedDimension?.brandCode !== undefined ? { brandCode: resolvedDimension.brandCode } : {}),
+    ...(resolvedDimension?.brandName ? { brandName: resolvedDimension.brandName } : {}),
+    ...(resolvedDimension?.cateName ? { cateName: resolvedDimension.cateName } : {}),
+    ...(resolvedDimension?.cateCode ? { cateCode: resolvedDimension.cateCode } : {}),
+  };
 
   return {
     ...baseParams,
-    params: {
-      ...baseParams.params,
-      timeRange,
-      ...(dimensions.brand ? { brand: dimensions.brand } : {}),
-      ...(dimensions.category ? { category: dimensions.category } : {}),
-    },
+    params,
+    missingSlots: [...new Set([...baseParams.missingSlots, ...validateBehaviorCondition(params)])],
   };
 }
 
@@ -245,6 +300,38 @@ function buildProtocol(dsl: DSLNode[], conditions: ParsedTagCondition[], tags: T
   });
 }
 
+function toConditionOperator(value: OperatorDSLNode["value"]): "AND" | "OR" | "NOT" {
+  if (value === "and") return "AND";
+  if (value === "or") return "OR";
+  return "NOT";
+}
+
+function buildConditionProtocol(dsl: DSLNode[], conditions: ParsedTagCondition[]) {
+  return dsl.flatMap<CrowdConditionNode>((node) => {
+    if (node.type === "operator") {
+      return [{ type: "operator", value: toConditionOperator(node.value) }];
+    }
+    if (node.type !== "tag") return [];
+
+    const condition = conditions.find((item) => item.nodeId === node.id);
+    if (!condition) return [];
+
+    return [
+      {
+        type: "tag",
+        labelName: condition.label,
+        dimension: typeof condition.params.dimension === "number" ? condition.params.dimension : undefined,
+        brandCode: typeof condition.params.brandCode === "number" ? condition.params.brandCode : undefined,
+        brandName: typeof condition.params.brandName === "string" ? condition.params.brandName : undefined,
+        cateName: typeof condition.params.cateName === "string" ? condition.params.cateName : undefined,
+        cateCode: typeof condition.params.cateCode === "string" ? condition.params.cateCode : undefined,
+        time: typeof condition.params.time === "number" ? condition.params.time : undefined,
+        labelCode: typeof condition.params.labelCode === "number" ? condition.params.labelCode : 0,
+      },
+    ];
+  });
+}
+
 function buildUI(protocol: ProtocolNode[], conditions: ParsedTagCondition[], missingSlots: string[]): AgentUIBlock[] {
   return [
     {
@@ -261,13 +348,15 @@ function buildUI(protocol: ProtocolNode[], conditions: ParsedTagCondition[], mis
   ];
 }
 
-export async function runTagCrowdAgent(request: AgentRequest) {
+export async function runTagCrowdAgent(request: AgentRequest, options: TagCrowdAgentOptions = {}) {
   const started = performance.now();
-  const tags = getAuthorizedTags(request.userId, request.sceneId);
-  const recalledTags = ragSearchRelevantTags(request.input, tags);
-  const dsl = buildLogicDSL(request.input, tags, recalledTags);
+  const tags = request.tagAccess?.authorizedTags ?? getAuthorizedTags(request.userId, request.sceneId);
+  const promptTags = request.tagAccess?.promptTags ?? ragSearchRelevantTags(request.input, tags);
+  const recalledTags = request.tagAccess?.candidateTags ?? promptTags;
+  const dsl = buildLogicDSL(request.input, tags, promptTags);
   const atomicNodes = dsl.filter((node): node is AtomicTagDSLNode => node.type === "tag");
-  const conditions = await Promise.all(atomicNodes.map((node) => parseAtomicTag(node, tags)));
+  const conditions = await Promise.all(atomicNodes.map((node) => parseAtomicTag(node, tags, options)));
+  const condition = buildConditionProtocol(dsl, conditions);
   const protocol = buildProtocol(dsl, conditions, tags);
   const missingSlots = [...new Set(conditions.flatMap((condition) => condition.missingSlots))];
 
@@ -277,8 +366,8 @@ export async function runTagCrowdAgent(request: AgentRequest) {
       node: "RAG 标签召回",
       status: recalledTags.length > 0 ? "success" : "warning",
       detail:
-        recalledTags.length > 0
-          ? `从授权标签库召回 ${recalledTags.length} 个相关标签：${recalledTags.map((tag) => tag.label).join("、")}`
+        promptTags.length > 0
+          ? `权限来源=${request.tagAccess?.source ?? "local"}，策略=${request.tagAccess?.strategy ?? "rag_topk"}；授权标签 ${tags.length} 个，喂给模型 ${promptTags.length} 个，RAG 候选 ${recalledTags.length} 个：${promptTags.map((tag) => tag.label).join("、")}`
           : "没有召回到相关授权标签",
       durationMs: Math.round(performance.now() - started),
     },
@@ -295,7 +384,7 @@ export async function runTagCrowdAgent(request: AgentRequest) {
       agent: "TagCrowdAgent",
       node: "原子标签解析工作流",
       status: conditions.length > 0 ? "success" : "warning",
-      detail: `并行触发 ${conditions.length} 个标签解析任务；行为标签并发解析维度、时间并拼接标签 JSON`,
+      detail: `并行触发 ${conditions.length} 个标签解析任务；行为标签必须调用品牌类目接口，并校验 dimension/time 与品牌类目编码`,
     },
     {
       agent: "TagCrowdAgent",
@@ -310,6 +399,7 @@ export async function runTagCrowdAgent(request: AgentRequest) {
     answer: missingSlots.length > 0 ? "已生成部分圈人逻辑，但还需要补齐必要参数。" : "已生成标签圈人逻辑树，请确认后创建人群。",
     dsl,
     conditions,
+    condition,
     protocol,
     missingSlots,
     ui: buildUI(protocol, conditions, missingSlots),

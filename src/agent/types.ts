@@ -11,6 +11,7 @@ export interface AgentRequest {
   userId: string;
   sceneId: string;
   llmNormalizedInput?: string;
+  tagAccess?: TagAccessContext;
 }
 
 export interface ChatMessage {
@@ -44,7 +45,7 @@ export interface AgentTraceNode {
   label: string;
   input: string;
   output: Record<string, unknown>;
-  status: "pending" | "complete" | "patched" | "skipped";
+  status: "pending" | "completed" | "patched" | "skipped";
   dependsOn: string[];
   invalidatedBy?: string;
   patchCommands?: PatchCommand[];
@@ -81,7 +82,7 @@ export interface AgentSessionState {
 }
 
 export interface AgentTraceStep {
-  agent: "MainAgent" | "TagCrowdAgent" | "ModelCrowdAgent" | "PresetCrowdSkillAgent";
+  agent: "MainAgent" | "TagCrowdAgent" | "ModelCrowdAgent" | "PresetCrowdSkillAgent" | "ChatAgent";
   node: string;
   status: "success" | "warning" | "skipped";
   detail: string;
@@ -110,6 +111,41 @@ export interface TagDefinition {
   componentType: "behaviorTag" | "profileTag" | "preferenceTag";
   params: TagParamDefinition[];
 }
+
+export interface TagAccessContext {
+  authorizedTags: TagDefinition[];
+  candidateTags: TagDefinition[];
+  promptTags: TagDefinition[];
+  strategy: "all_authorized" | "hybrid_vector" | "lexical_fallback";
+  source: "api" | "local";
+  totalAuthorized: number;
+  promptTagLimit: number;
+}
+
+export interface BehaviorDimensionResolution {
+  dimension?: number;
+  brandCode?: number;
+  brandName?: string;
+  cateName?: string;
+  cateCode?: string;
+}
+
+export type CrowdConditionNode =
+  | {
+      type: "tag";
+      labelName: string;
+      dimension?: number;
+      brandCode?: number;
+      brandName?: string;
+      cateName?: string;
+      cateCode?: string;
+      time?: number;
+      labelCode: number;
+    }
+  | {
+      type: "operator";
+      value: "AND" | "OR" | "NOT";
+    };
 
 export interface AtomicTagDSLNode {
   id: string;
@@ -177,6 +213,7 @@ export interface SubAgentResult {
   answer: string;
   dsl: DSLNode[];
   conditions: ParsedTagCondition[];
+  condition: CrowdConditionNode[];
   protocol: ProtocolNode[];
   missingSlots: string[];
   ui: AgentUIBlock[];
@@ -194,6 +231,7 @@ export interface MainAgentResult extends SubAgentResult {
     route: string;
     needConfirm: boolean;
     dsl: DSLNode[];
+    condition: CrowdConditionNode[];
     protocol: ProtocolNode[];
     missingSlots: string[];
   };

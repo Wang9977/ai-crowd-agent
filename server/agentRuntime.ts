@@ -1,5 +1,7 @@
 import type { AgentSessionState, AgentTraceNode, AgentTurnMode, AgentWorkflowTrace, ChatMessage, MainAgentResult, PatchCommand } from "../src/agent";
-import { runCrowdAgentGraph } from "./langgraphCrowdWorkflow";
+import { classifyCrowdIntent, runCrowdAgentGraph } from "./langgraphCrowdWorkflow";
+import { chatWithLLM } from "./llmClient";
+import { formatMemoryContext, recallMemories } from "./memoryStore";
 
 export interface AgentRuntimeEvent {
   event: "session" | "state" | "component" | "token" | "trace" | "message" | "result" | "error" | "done";
@@ -31,7 +33,45 @@ function buildAssistantReply(result: Awaited<ReturnType<typeof runCrowdAgentGrap
   if (result.missingSlots.length > 0) {
     return `${result.answer}\n需要补充：${result.missingSlots.join("、")}。`;
   }
-  return `${result.answer}\n我已经返显逻辑树和标签条件，确认后可以创建人群。`;
+  if (result.intent === "tag_crowd") {
+    return `${result.answer}\n我已经返显逻辑树和标签条件，确认后可以创建人群。`;
+  }
+  return result.answer;
+}
+
+function buildChatResult(input: string, answer: string, usedModel: boolean): MainAgentResult {
+  const trace = {
+    agent: "ChatAgent" as const,
+    node: "非圈人需求闲聊回复",
+    status: usedModel ? ("success" as const) : ("warning" as const),
+    detail: usedModel ? "用户输入不是创建人群需求，已直接调用大模型回复。" : "未配置可用大模型，返回本地兜底回复。",
+  };
+
+  return {
+    handledBy: "unknown",
+    answer,
+    dsl: [],
+    conditions: [],
+    condition: [],
+    protocol: [],
+    missingSlots: [],
+    ui: [{ componentType: "resultCard", payload: { title: "闲聊回复", input, answer } }],
+    trace: [trace],
+    intent: "unknown",
+    intentLabel: "闲聊回复",
+    needConfirm: false,
+    canCreate: false,
+    warnings: [],
+    structuredOutput: {
+      intent: "unknown",
+      route: "闲聊回复",
+      needConfirm: false,
+      dsl: [],
+      condition: [],
+      protocol: [],
+      missingSlots: [],
+    },
+  };
 }
 
 function mockDelay(ms: number) {
@@ -49,7 +89,7 @@ function makeTraceNode(
   input: string,
   output: Record<string, unknown>,
   dependsOn: string[] = [],
-  status: AgentTraceNode["status"] = "complete",
+  status: AgentTraceNode["status"] = "completed",
 ): AgentTraceNode {
   return { nodeId, nodeType, label, input, output, status, dependsOn };
 }
@@ -129,9 +169,15 @@ function applyPatchCommandToResult(result: MainAgentResult, command: PatchComman
       ? { ...node, params: { ...node.params, brand } }
       : node,
   );
+  next.condition = next.condition.map((condition) =>
+    command.op === "replace" && command.targetField === "params.brand" && condition.type === "tag" && condition.brandName
+      ? { ...condition, brandName: brand }
+      : condition,
+  );
   next.structuredOutput = {
     ...next.structuredOutput,
     dsl: next.dsl,
+    condition: next.condition,
     protocol: next.structuredOutput.protocol.map((node) =>
       command.op === "replace" && command.targetField === "params.brand" && node.type === 2 && node.id === nodeId
         ? { ...node, params: { ...node.params, brand } }
@@ -244,7 +290,7 @@ function patchTraceRecord(
       if (downstream.has(node.nodeId) && node.nodeId !== affectedNodeId) {
         return {
           ...node,
-          status: "complete",
+          status: "completed",
           input: command.targetField === "params.brand" ? replaceBrandText(node.input, String(command.value ?? "")) : node.input,
           invalidatedBy: command.commandId,
           output: {
@@ -269,6 +315,50 @@ export async function runAgentTurn(
   if (!trimmed) return state;
 
   emit({ event: "session", data: { sessionId: state.sessionId } });
+  const turn = classifyTurn(state, trimmed);
+
+  if (turn.mode !== "modify" && classifyCrowdIntent(trimmed) === "unknown") {
+    const traceId = turn.traceId;
+    const chat = await chatWithLLM(trimmed, state.workingInput);
+    const result = buildChatResult(trimmed, chat.answer, chat.usedModel);
+    const traceRecord: AgentWorkflowTrace = {
+      traceId,
+      mode: "create",
+      originalInput: trimmed,
+      currentInput: trimmed,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      nodes: [
+        makeTraceNode("routeIntent", "routeIntent", "识别为非圈人需求", trimmed, { intent: "unknown", route: "ChatAgent" }, []),
+        makeTraceNode("subAgent", "subAgent", "ChatAgent", trimmed, { usedModel: chat.usedModel }, ["routeIntent"]),
+        makeTraceNode("finalize", "finalize", "自然语言回复", trimmed, { canCreate: false }, ["subAgent"]),
+      ],
+      edges: [
+        { from: "routeIntent", to: "subAgent", reason: "非创建人群需求直接转 ChatAgent" },
+        { from: "subAgent", to: "finalize", reason: "大模型回复完成" },
+      ],
+      patchCommands: [],
+    };
+    const nextState: AgentSessionState = {
+      ...state,
+      messages: [
+        ...state.messages,
+        { ...makeMessage("user", trimmed), traceId },
+        { ...makeMessage("assistant", chat.answer, result), traceId },
+      ],
+      workingInput: state.workingInput,
+      pendingSlots: [],
+      latestResult: result,
+      activeTraceId: traceId,
+      traces: upsertTrace(state, traceRecord),
+    };
+
+    emit({ event: "message", data: { role: "assistant", content: chat.answer } });
+    emit({ event: "result", data: { session: nextState, result } });
+    emit({ event: "done", data: { ok: true } });
+    return nextState;
+  }
+
   emit({
     event: "state",
     data: {
@@ -294,7 +384,6 @@ export async function runAgentTurn(
   await mockDelay(260);
   emit({ event: "trace", data: { agent: "ServerRuntime", node: "SSE 连接建立", status: "success", detail: "开始处理用户消息" } });
 
-  const turn = classifyTurn(state, trimmed);
   emit({
     event: "component",
     data: {
@@ -349,10 +438,10 @@ export async function runAgentTurn(
         label: "局部重放计划",
         status: "output-available",
         steps: [
-          { title: "读取上次 checkpoint DAG", status: "complete" },
-          { title: `生成 PatchCommand：${turn.patchCommand.commandId}`, status: "complete" },
-          { title: `定位 path：${turn.patchCommand.path}`, status: "complete" },
-          { title: "标记 subAgent 下游节点失效并重放 finalize/result", status: "complete" },
+          { title: "读取上次 checkpoint DAG", status: "completed" },
+          { title: `生成 PatchCommand：${turn.patchCommand.commandId}`, status: "completed" },
+          { title: `定位 path：${turn.patchCommand.path}`, status: "completed" },
+          { title: "标记 subAgent 下游节点失效并重放 finalize/result", status: "completed" },
         ],
       },
     });
@@ -391,6 +480,9 @@ export async function runAgentTurn(
   }
 
   const finalInput = mergeInput(state, trimmed);
+  const memories = await recallMemories(state.userId, state.sceneId, finalInput);
+  const memoryContext = formatMemoryContext(memories);
+  const graphContext = [state.workingInput, memoryContext].filter(Boolean).join("\n");
   emit({
     event: "state",
     data: {
@@ -399,6 +491,19 @@ export async function runAgentTurn(
       description: shouldMergeWithPrevious(state, trimmed) ? "检测到上一轮缺失槽位，本轮输入将作为补充条件合并。" : "本轮输入将作为新的圈人需求处理。",
     },
   });
+  if (memoryContext) {
+    emit({
+      event: "component",
+      data: {
+        id: "long-term-memory",
+        type: "tool",
+        label: "PostgresMemory",
+        status: "output-available",
+        input: { userId: state.userId, sceneId: state.sceneId, query: finalInput },
+        output: { recalled: memories.length, memories: memories.map((memory) => memory.content) },
+      },
+    });
+  }
   emit({
     event: "component",
     data: {
@@ -418,7 +523,7 @@ export async function runAgentTurn(
   const result = await runCrowdAgentGraph(
     {
       input: finalInput,
-      context: state.workingInput,
+      context: graphContext,
       userId: state.userId,
       sceneId: state.sceneId,
     },
@@ -439,20 +544,20 @@ export async function runAgentTurn(
     activeTraceId: turn.traceId,
     traces: upsertTrace(state, traceRecord),
   };
-
   emit({ event: "message", data: { role: "assistant", content: reply } });
   emit({
     event: "component",
     data: {
       id: "result",
       type: "result",
-      label: "最终圈人协议",
-      status: result.canCreate ? "output-available" : "output-error",
+      label: result.intent === "unknown" ? "闲聊回复" : "最终圈人协议",
+      status: result.canCreate || result.intent === "unknown" ? "output-available" : "needs-input",
       output: {
         mode: "create",
         traceId: turn.traceId,
         intentLabel: result.intentLabel,
         conditionsCount: result.conditions.length,
+        ...(result.intent === "tag_crowd" ? { condition: result.condition } : {}),
         protocolNodes: result.protocol.length,
         missingSlots: result.missingSlots,
         canCreate: result.canCreate,
@@ -462,9 +567,14 @@ export async function runAgentTurn(
   emit({
     event: "state",
     data: {
-      status: result.canCreate ? "output-available" : "output-error",
-      label: result.canCreate ? "协议已生成" : "等待补充信息",
-      description: result.canCreate ? "结构化协议已可用于创建人群。" : `仍缺少：${result.missingSlots.join("、") || "有效圈人条件"}。`,
+      status: result.canCreate || result.intent === "unknown" ? "output-available" : "needs-input",
+      label: result.intent === "unknown" ? "已回复" : result.canCreate ? "协议已生成" : "等待补充信息",
+      description:
+        result.intent === "unknown"
+          ? "当前输入不是创建人群需求，已由大模型完成闲聊回复。"
+          : result.canCreate
+            ? "结构化协议已可用于创建人群。"
+            : `仍缺少：${result.missingSlots.join("、") || "有效圈人条件"}。`,
     },
   });
   emit({ event: "result", data: { session: nextState, result } });
