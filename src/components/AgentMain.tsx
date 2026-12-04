@@ -514,8 +514,8 @@ function RuntimePanel({
         <section className="agent-runtime-card reasoning">
           <header>
             <div>
-              <span>Reasoning</span>
-              <strong>LLM Token Stream</strong>
+              <span>{isMockAgentMode ? "Mock" : "Reasoning"}</span>
+              <strong>{isMockAgentMode ? "Mock Response Stream" : "LLM Token Stream"}</strong>
             </div>
             <Tag color="processing">streaming</Tag>
           </header>

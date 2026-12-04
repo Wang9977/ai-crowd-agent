@@ -40,7 +40,7 @@ function mockWorkingInput(session: AgentSessionState, message: string) {
     return session.workingInput.replace(/小米|华为|苹果|iphone/gi, brand);
   }
   if (session.pendingSlots.length && message.length <= 24 && !/创建|新建|圈选|找一批/.test(message)) {
-    return `${session.workingInput}，${message}`;
+    return `${session.workingInput} ${message}`;
   }
   return message;
 }

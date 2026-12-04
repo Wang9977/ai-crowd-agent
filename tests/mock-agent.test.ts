@@ -59,6 +59,8 @@ test("mock slot filling, history isolation and confirmation remain consistent", 
   await assert.rejects(api.confirm({ sessionId: first.session.sessionId }), /补齐参数/);
   const second = await send(api, "小米手机", first.session.sessionId);
   assert.equal(second.session.latestResult?.canCreate, true);
+  assert.equal(second.session.latestResult.conditions.length, 1);
+  assert.equal(second.session.latestResult.conditions[0].tagCode, "browse_behavior");
   assert.equal(second.session.messages.length, 5);
   const confirmed = await api.confirm({ sessionId: second.session.sessionId });
   assert.deepEqual(await api.confirm({ sessionId: second.session.sessionId }), confirmed);
