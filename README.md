@@ -123,7 +123,7 @@ export AGENT_TOOL_MAX_ATTEMPTS=3
 export AGENT_ALLOWED_SCENES=retail_marketing
 ```
 
-## GitHub Pages 静态预览
+## GitHub Pages Mock 交互演示
 
 在仓库的 **Settings → Pages** 中，选择 **Deploy from a branch → `gh-pages` → `/ (root)`**。发布分支只存放构建产物和 `.nojekyll` 文件，不包含 Node 服务。
 
@@ -131,7 +131,11 @@ export AGENT_ALLOWED_SCENES=retail_marketing
 VITE_STATIC_PREVIEW=true npm run build -- --base /ai-crowd-agent/
 ```
 
-更新预览时，将 `build/` 的内容和空的 `.nojekyll` 文件发布到 `gh-pages` 根目录。静态预览不支持在线对话、历史查询或创建人群；本地完整体验仍按上面的 Run 指南启动。
+更新演示时，将 `build/` 的内容和空的 `.nojekyll` 文件发布到 `gh-pages` 根目录。`VITE_STATIC_PREVIEW=true` 会将聊天事件流、历史查询和确认接口替换为浏览器内 Mock，不会请求 `localhost` 或真实 API；不设置该标记时仍使用正常后端。
+
+演示支持输入和推荐示例、多轮补槽、品牌修改、模拟确认、新会话和当前页面内的历史切换。Mock 复用本地标签解析规则，并使用示例品牌/类目编码和模拟人数；模型/Skill 结果也仅为演示，不调用真实模型、不执行 SQL、不创建真实人群、不写入长期记忆。历史仅保存在当前页面内存，刷新后清空。
+
+可以输入“圈选浏览用户”，再补充“小米手机”体验补槽；点击结果中的品牌按钮会重新解析指定条件。Mock 仅支持示例词表和有限规则，不是通用自然语言理解服务，无法识别的标签/参数需要改写。本地完整体验仍按上面的 Run 指南启动。
 
 ## 产品方案文档
 

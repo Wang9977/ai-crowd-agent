@@ -4,7 +4,7 @@ import { estimateCrowdSize } from "./services/crowdService";
 import { validateAgentResult } from "./services/resultPolicy";
 import { runModelCrowdAgent } from "./subagents/modelCrowdAgent";
 import { runPresetCrowdSkillAgent } from "./subagents/presetCrowdSkillAgent";
-import { runTagCrowdAgent } from "./subagents/tagCrowdAgent";
+import { runTagCrowdAgent, type TagCrowdAgentOptions } from "./subagents/tagCrowdAgent";
 import { includesAny } from "./utils/text";
 
 function classifyIntent(input: string): CrowdIntent {
@@ -30,7 +30,7 @@ function intentLabel(intent: CrowdIntent) {
   }[intent];
 }
 
-export async function runMainCrowdAgent(request: AgentRequest): Promise<MainAgentResult> {
+export async function runMainCrowdAgent(request: AgentRequest, tagOptions: TagCrowdAgentOptions = {}): Promise<MainAgentResult> {
   const started = performance.now();
   const intent = classifyIntent(request.input);
   const routeTrace = {
@@ -47,7 +47,7 @@ export async function runMainCrowdAgent(request: AgentRequest): Promise<MainAgen
       : intent === "preset_skill"
         ? await runPresetCrowdSkillAgent(request)
         : intent === "tag_crowd"
-          ? await runTagCrowdAgent(request)
+          ? await runTagCrowdAgent(request, tagOptions)
           : {
               handledBy: "unknown" as const,
               answer: "你好，我是 AI 圈人 Agent。你可以问我有哪些功能，也可以直接描述想创建的人群需求。",

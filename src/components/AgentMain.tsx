@@ -19,6 +19,7 @@ import {
   createAgentSession,
   crowdAgentSamples,
   getHistory,
+  isMockAgentMode,
   sendAgentMessageSSE,
   type AgentRuntimeComponent,
   type AgentRuntimeStatus,
@@ -29,8 +30,6 @@ import {
   type ProtocolNode,
 } from "../agent";
 import "./AgentMain.css";
-
-const staticPreview = import.meta.env.VITE_STATIC_PREVIEW === "true";
 
 function formatParams(params: ParsedTagCondition["params"]) {
   const entries = Object.entries(params);
@@ -257,8 +256,10 @@ function ResultConfirmPanel({
     <div className="agent-confirm-panel">
       <div>
         <strong>结果确认</strong>
-        <p>{confirmed ? "人群协议已提交，并写入长期记忆。" : "校验信息已通过，可以确认创建人群。"}</p>
-        {confirmError && <span>长期记忆写入失败：{confirmError}</span>}
+        <p>{isMockAgentMode
+          ? confirmed ? "Mock 确认完成，未创建真实人群或写入长期记忆。" : "可以模拟确认；本操作不会执行 SQL 或创建真实人群。"
+          : confirmed ? "人群协议已提交，并写入长期记忆。" : "校验信息已通过，可以确认创建人群。"}</p>
+        {confirmError && <span>{isMockAgentMode ? "Mock 确认失败" : "长期记忆写入失败"}：{confirmError}</span>}
       </div>
       <Button
         disabled={confirmed || isConfirming}
@@ -267,7 +268,7 @@ function ResultConfirmPanel({
         onClick={onConfirmCreateCrowd}
         type="primary"
       >
-        {confirmed ? "已创建" : "确认创建人群"}
+        {isMockAgentMode ? confirmed ? "已模拟确认" : "模拟创建人群" : confirmed ? "已创建" : "确认创建人群"}
       </Button>
     </div>
   );
@@ -286,11 +287,11 @@ function RuntimeResultPreview({
   confirmed?: boolean;
   confirmError?: string;
 }) {
-  if (result.intent !== "tag_crowd") return null;
+  if (result.intent !== "tag_crowd" && (!isMockAgentMode || result.intent === "unknown")) return null;
 
   return (
     <div className="agent-runtime-result-preview">
-      <ResultLogicPreview result={result} />
+      {result.intent === "tag_crowd" ? <ResultLogicPreview result={result} /> : <p>{result.answer}</p>}
       <ResultConfirmPanel
         canShowConfirm
         confirmed={confirmed}
@@ -743,7 +744,6 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
   }, []);
 
   async function loadHistory() {
-    if (staticPreview) return;
     setIsHistoryLoading(true);
     setHistoryError("");
     try {
@@ -774,6 +774,12 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
   }
 
   function patchSessionBrand(nodeId: string, brand: string) {
+    if (isMockAgentMode) {
+      if (isThinking) return;
+      const index = latestResult?.conditions.findIndex((condition) => condition.nodeId === nodeId) ?? -1;
+      if (index >= 0) void sendToServer(`将第${index + 1}个条件的品牌改成${brand}`);
+      return;
+    }
     setConfirmed(false);
     setConfirmError("");
     setSession((prev) => ({
@@ -883,10 +889,14 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
     ],
     [
       agentState,
+      confirmed,
+      confirmError,
       displayedRuntimeEvents,
       failedInput,
+      isConfirming,
       isReplaying,
       isThinking,
+      latestResult,
       pendingUserInput,
       runtimeComponents,
       sessionMessages,
@@ -907,7 +917,7 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
         ? {
             status: "pending",
             label: "Pending",
-            description: "输入已提交，等待 mock SSE 返回状态事件。",
+            description: isMockAgentMode ? "输入已提交，等待浏览器 Mock 事件流。" : "输入已提交，等待 SSE 返回状态事件。",
           }
         : null,
     );
@@ -929,7 +939,7 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
     setReplayIndex(null);
     setIsReplaying(false);
     setStreamPreview("");
-    if (!isOnline) {
+    if (!isOnline && !isMockAgentMode) {
       setIsThinking(false);
       setFailedInput(content);
       setAgentState({
@@ -1107,6 +1117,7 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
   }
 
   function resetSession() {
+    activeRequestRef.current?.abort();
     setSession(createAgentSession());
     setDraft("");
     clearRuntimeState();
@@ -1215,24 +1226,24 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
                 className="agent-conversations"
                 creation={{ onClick: resetSession, label: "新建圈人会话" }}
               />
-              {!staticPreview && <div className="agent-history-meta">
+              <div className="agent-history-meta">
                 <span>{isHistoryLoading ? "历史加载中" : `${historySessions.length} 条历史会话`}</span>
                 <Button loading={isHistoryLoading} onClick={() => void loadHistory()} size="small">
                   刷新
                 </Button>
-              </div>}
+              </div>
               {historyError && <p className="agent-history-error">{historyError}</p>}
 
               <div className="agent-state-panel">
                 <span>多轮状态</span>
-                <strong>{staticPreview ? "静态预览" : sessionPendingSlots.length ? "等待补充参数" : "可继续输入"}</strong>
+                <strong>{sessionPendingSlots.length ? "等待补充参数" : "可继续输入"}</strong>
                 <p>历史消息：{sessionMessages.length}</p>
                 <p>待补充：{sessionPendingSlots.length ? sessionPendingSlots.join("、") : "无"}</p>
                 <p>当前 traceId：{session.activeTraceId ?? "无"}</p>
                 <p>Trace 数量：{sessionTraces.length}</p>
                 <p>DAG：{activeTrace ? `${activeTrace.nodes.length} nodes / ${activeTrace.edges.length} edges` : "无"}</p>
                 <p className={isOnline ? "agent-online" : "agent-offline"}>
-                  <WifiOutlined /> {staticPreview ? "未连接 Agent 服务" : `SSE 网络：${isOnline ? "在线" : "离线"}`}
+                  <WifiOutlined /> {isMockAgentMode ? "Mock 接口：浏览器本地模拟" : `SSE 网络：${isOnline ? "在线" : "离线"}`}
                 </p>
               </div>
 
@@ -1253,7 +1264,7 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
                     <RobotOutlined />
                     <span>Agent 对话</span>
                   </div>
-                  <p>{staticPreview ? "此站点为 GitHub Pages 静态预览，未连接后端，不支持在线对话、历史查询或创建人群。" : "输入自然语言需求，SSE 会实时流式返回推理片段和结构化圈人结果。"}</p>
+                  <p>{isMockAgentMode ? "Mock 交互演示：支持输入、示例、多轮补充、品牌修改、模拟确认及本页会话历史。所有结果均为演示数据，不调用真实 API；刷新页面清空历史。" : "输入自然语言需求，SSE 会实时流式返回推理片段和结构化圈人结果。"}</p>
                 </div>
                 {latestResult && latestResult.intent !== "unknown" && (
                   <Tag color={latestResult.canCreate ? "success" : "warning"}>{latestResult.canCreate ? "可创建" : "需补充"}</Tag>
@@ -1265,7 +1276,7 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
                 items={promptItems}
                 wrap
                 fadeIn
-                onItemClick={staticPreview ? undefined : ({ data }) => sendSample(data.key)}
+                onItemClick={({ data }) => sendSample(data.key)}
                 className="agent-prompts"
               />
 
@@ -1290,19 +1301,18 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
               </div>
 
               <Sender
-                disabled={staticPreview}
                 value={draft}
                 loading={isThinking}
                 submitType="enter"
                 autoSize={{ minRows: 2, maxRows: 5 }}
-                placeholder={staticPreview ? "静态预览不支持发送消息" : "输入圈人需求，或补充上轮缺失参数..."}
+                placeholder={isMockAgentMode ? "输入圈人需求，体验 Mock 圈人流程..." : "输入圈人需求，或补充上轮缺失参数..."}
                 onChange={(value) => setDraft(value)}
                 onSubmit={submitMessage}
-                onCancel={() => setIsThinking(false)}
+                onCancel={() => activeRequestRef.current?.abort()}
                 prefix={<SendOutlined />}
                 footer={
                   <div className="agent-sender-footer">
-                    {!staticPreview && <span>Enter 发送，Shift + Enter 换行</span>}
+                    <span>Enter 发送，Shift + Enter 换行{isMockAgentMode ? " · Mock 数据，仅供演示" : ""}</span>
                     {latestResult?.warnings.map((warning) => (
                       <Tag color="gold" key={warning}>
                         {warning}
@@ -1319,7 +1329,7 @@ export function AgentMain({ onShowResume = () => undefined }: { onShowResume?: (
                     <span className="agent-warning-inline">本轮 SSE 中断，已保留输入和状态。</span>
                   </div>
                   <Space>
-                    <Button disabled={!isOnline || isThinking} onClick={retryFailedInput}>
+                    <Button disabled={(!isOnline && !isMockAgentMode) || isThinking} onClick={retryFailedInput}>
                       重试本轮
                     </Button>
                   </Space>

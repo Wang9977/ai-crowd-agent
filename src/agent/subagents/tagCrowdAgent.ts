@@ -21,7 +21,7 @@ type BehaviorDimensions = {
   category?: string;
 };
 
-interface TagCrowdAgentOptions {
+export interface TagCrowdAgentOptions {
   resolveBehaviorDimension?: (context: string) => Promise<BehaviorDimensionResolution | null>;
 }
 

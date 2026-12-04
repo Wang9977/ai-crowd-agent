@@ -2,6 +2,22 @@ import type { AgentSessionState, MainAgentResult } from "./types";
 
 const agentApiBaseUrl = (import.meta.env?.VITE_AGENT_API_BASE_URL ?? "http://127.0.0.1:8787").replace(/\/$/, "");
 
+export const isMockAgentMode = import.meta.env?.VITE_STATIC_PREVIEW === "true";
+
+export interface AgentChatPayload {
+  sessionId?: string;
+  message: string;
+  userId?: string;
+  sceneId?: string;
+}
+
+export interface AgentHistoryPayload {
+  userId?: string;
+  sceneId?: string;
+  limit?: number;
+  sessionId?: string;
+}
+
 export type AgentRuntimeStatus =
   | "submitted"
   | "pending"
@@ -61,10 +77,14 @@ function parseSSEBlock(block: string): AgentSSEEvent | null {
 }
 
 export async function sendAgentMessageSSE(
-  payload: { sessionId?: string; message: string; userId?: string; sceneId?: string },
+  payload: AgentChatPayload,
   onEvent: (event: AgentSSEEvent) => void,
   options?: { signal?: AbortSignal },
 ) {
+  if (isMockAgentMode) {
+    const { mockAgentApi } = await import("./mockAgentApi");
+    return mockAgentApi.sendMessage(payload, onEvent, options);
+  }
   const response = await fetch(`${agentApiBaseUrl}/api/agent/chat/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -100,6 +120,10 @@ export async function sendAgentMessageSSE(
 }
 
 export async function confirmCrowdMemory(payload: { sessionId: string; userId?: string; sceneId?: string }) {
+  if (isMockAgentMode) {
+    const { mockAgentApi } = await import("./mockAgentApi");
+    return mockAgentApi.confirm(payload);
+  }
   const response = await fetch(`${agentApiBaseUrl}/api/agent/memory/confirm`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -112,7 +136,11 @@ export async function confirmCrowdMemory(payload: { sessionId: string; userId?: 
   return data;
 }
 
-export async function getHistory(payload: { userId?: string; sceneId?: string; limit?: number; sessionId?: string }) {
+export async function getHistory(payload: AgentHistoryPayload) {
+  if (isMockAgentMode) {
+    const { mockAgentApi } = await import("./mockAgentApi");
+    return mockAgentApi.getHistory(payload);
+  }
   const params = new URLSearchParams();
   if (payload.userId) params.set("userId", payload.userId);
   if (payload.sceneId) params.set("sceneId", payload.sceneId);
